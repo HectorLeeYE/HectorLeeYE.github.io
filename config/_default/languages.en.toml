@@ -24,6 +24,9 @@ mail-spark = "mailto:hector.lee.2021@scis.smu.edu.sg"
 [[params.author.links]]
 box = "https://app.hackthebox.com/profile/1919737"
 
+[[params.author.links]]
+file-cv = "/resume/"
+
 [params.author]
 name = "Hector Lee"
 image = "SpiderLily.jpg"

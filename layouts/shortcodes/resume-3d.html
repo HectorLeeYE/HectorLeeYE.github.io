@@ -1,0 +1,204 @@
+{{- $src := .Get "src" | default "/resume.pdf" -}}
+<div id="resume-viewer"
+  class="not-prose relative w-full overflow-hidden rounded-xl border border-neutral-300 dark:border-neutral-700"
+  style="height: 75vh; min-height: 440px; background: radial-gradient(ellipse at center, rgba(120,120,140,0.18) 0%, rgba(20,20,25,0.35) 100%);">
+  <canvas id="resume-canvas" class="absolute inset-0 h-full w-full cursor-grab" style="touch-action: none;"></canvas>
+  <div id="resume-loading" class="absolute inset-0 flex items-center justify-center">
+    <p class="animate-pulse text-neutral-500 dark:text-neutral-400">Loading resume&hellip;</p>
+  </div>
+  <div id="resume-error" class="absolute inset-0 hidden p-4">
+    <object data="{{ $src }}" type="application/pdf" width="100%" height="100%" aria-label="Resume PDF">
+      <p class="text-neutral-500">
+        Your browser cannot display the 3D viewer.
+        <a class="underline" href="{{ $src }}">Open the PDF directly instead.</a>
+      </p>
+    </object>
+  </div>
+  <div class="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-neutral-300 bg-white/80 px-3 py-1.5 text-sm shadow-sm backdrop-blur dark:border-neutral-700 dark:bg-neutral-900/80">
+    <span class="pointer-events-none select-none text-neutral-500 dark:text-neutral-400">Drag to rotate &middot; scroll to zoom &middot; right-drag / two fingers to pan</span>
+    <button id="resume-flip" class="pointer-events-auto hidden rounded-full px-2 py-0.5 hover:text-primary-600 dark:hover:text-primary-400" type="button">Flip</button>
+    <span id="resume-pagecount" class="pointer-events-none hidden text-neutral-500 dark:text-neutral-400"></span>
+    <button id="resume-reset" class="pointer-events-auto rounded-full px-2 py-0.5 hover:text-primary-600 dark:hover:text-primary-400" type="button">Reset view</button>
+    <a class="pointer-events-auto rounded-full px-2 py-0.5 hover:text-primary-600 dark:hover:text-primary-400" href="{{ $src }}" download>Download</a>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+  const SRC = {{ $src }};
+
+  const viewer = document.getElementById('resume-viewer');
+  const canvas = document.getElementById('resume-canvas');
+  const loading = document.getElementById('resume-loading');
+  const errorBox = document.getElementById('resume-error');
+  const flipBtn = document.getElementById('resume-flip');
+  const pageCount = document.getElementById('resume-pagecount');
+  const resetBtn = document.getElementById('resume-reset');
+
+  function fail() {
+    loading.classList.add('hidden');
+    canvas.style.display = 'none';
+    errorBox.classList.remove('hidden');
+    errorBox.style.display = 'block';
+    flipBtn.classList.add('hidden');
+    resetBtn.parentElement.style.display = 'none';
+  }
+
+  async function main() {
+    // Wait for the deferred pdf.js UMD build.
+    for (let i = 0; i < 100 && !window.pdfjsLib; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (!window.pdfjsLib) throw new Error('pdf.js unavailable');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+      'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+    const pdf = await window.pdfjsLib.getDocument({ url: SRC }).promise;
+    const numPages = pdf.numPages;
+
+    // Render every page to an offscreen canvas (~2000px wide for crisp text when zoomed).
+    const pageCanvases = [];
+    for (let i = 1; i <= numPages; i++) {
+      const page = await pdf.getPage(i);
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(2000 / base.width, 4);
+      const viewport = page.getViewport({ scale: scale });
+      const c = document.createElement('canvas');
+      c.width = Math.floor(viewport.width);
+      c.height = Math.floor(viewport.height);
+      await page.render({ canvasContext: c.getContext('2d'), viewport: viewport }).promise;
+      pageCanvases.push(c);
+    }
+
+    // Scene setup
+    const renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 2.4));
+    const dir = new THREE.DirectionalLight(0xffffff, 1.6);
+    dir.position.set(2, 3, 5);
+    scene.add(dir);
+
+    // Paper: a thin box, front face carries the resume texture.
+    const aspect = pageCanvases[0].width / pageCanvases[0].height;
+    const paperW = 2.4;
+    const paperH = paperW / aspect;
+    const depth = 0.02;
+
+    const textures = pageCanvases.map(c => {
+      const t = new THREE.CanvasTexture(c);
+      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      t.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    });
+
+    const edgeMat = new THREE.MeshLambertMaterial({ color: 0xd8d4c8 });
+    const frontMat = new THREE.MeshLambertMaterial({ map: textures[0] });
+    const backMat = numPages > 1
+      ? new THREE.MeshLambertMaterial({ map: textures[1 % numPages] })
+      : new THREE.MeshLambertMaterial({ color: 0xeceae2 });
+    const paper = new THREE.Mesh(
+      new THREE.BoxGeometry(paperW, paperH, depth),
+      [edgeMat, edgeMat, edgeMat, edgeMat, frontMat, backMat]
+    );
+    scene.add(paper);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.enablePan = true;
+    controls.screenSpacePanning = true;
+    controls.zoomToCursor = true;
+    controls.minDistance = 0.9;
+    controls.maxDistance = 12;
+    controls.target.set(0, 0, 0);
+
+    // Initial framing: whole page visible with a small margin, slightly tilted.
+    const viewDir = new THREE.Vector3(0.9, 0.45, 2).normalize();
+    function framePage() {
+      const radius = Math.hypot(paperW / 2, paperH / 2);
+      const fovY = THREE.MathUtils.degToRad(camera.fov);
+      const fovX = 2 * Math.atan(Math.tan(fovY / 2) * camera.aspect);
+      const dist = Math.max(radius / Math.sin(fovY / 2), radius / Math.sin(fovX / 2)) * 1.06;
+      camera.position.copy(viewDir).multiplyScalar(dist);
+    }
+
+    // Page flipping (only meaningful for multi-page PDFs).
+    let frontIdx = 0;
+    let flipping = false;
+    if (numPages > 1) {
+      flipBtn.classList.remove('hidden');
+      pageCount.classList.remove('hidden');
+      pageCount.textContent = '1 / ' + numPages;
+    }
+    flipBtn.addEventListener('click', () => {
+      if (!flipping) flipping = true;
+    });
+
+    const FLIP_SPEED = 2.6; // radians per second
+    function updateFlip(dt) {
+      if (!flipping) return;
+      paper.rotation.y -= FLIP_SPEED * dt;
+      if (paper.rotation.y <= -Math.PI) {
+        paper.rotation.y = 0;
+        frontIdx = (frontIdx + 1) % numPages;
+        frontMat.map = textures[frontIdx];
+        frontMat.needsUpdate = true;
+        const backIdx = (frontIdx + 1) % numPages;
+        backMat.map = textures[backIdx];
+        backMat.needsUpdate = true;
+        pageCount.textContent = (frontIdx + 1) + ' / ' + numPages;
+        flipping = false;
+      }
+    }
+
+    resetBtn.addEventListener('click', () => {
+      framePage();
+      controls.target.set(0, 0, 0);
+      paper.rotation.set(0, 0, 0);
+      flipping = false;
+      controls.update();
+    });
+
+    function resize() {
+      const w = viewer.clientWidth;
+      const h = viewer.clientHeight;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    new ResizeObserver(resize).observe(viewer);
+    resize();
+    framePage();
+    controls.update();
+
+    loading.classList.add('hidden');
+
+    const clock = new THREE.Clock();
+    renderer.setAnimationLoop(() => {
+      const dt = clock.getDelta();
+      updateFlip(dt);
+      controls.update();
+      renderer.render(scene, camera);
+    });
+  }
+
+  main().catch(err => {
+    console.error('Resume 3D viewer failed:', err);
+    fail();
+  });
+</script>
